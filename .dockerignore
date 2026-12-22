@@ -10,3 +10,8 @@ inventory.ini
 *.pem
 nohup.out
 .DS_Store
+
+# Local runtime data
+run
+logs
+mcp-server.env

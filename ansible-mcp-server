@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Process manager for ansible-mcp-server: start | stop | status | restart
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+PID_FILE="${ANSIBLE_MCP_PID_FILE:-$SCRIPT_DIR/run/ansible-mcp.pid}"
+LOG_FILE="${ANSIBLE_MCP_LOG_FILE:-$SCRIPT_DIR/logs/ansible-mcp.log}"
+PYTHON_BIN="${PYTHON_BIN:-$SCRIPT_DIR/.venv/bin/python}"
+
+usage() {
+  cat <<'EOF'
+Usage: ./ansible-mcp-server {start|stop|status|restart}
+
+Environment:
+  ANSIBLE_MCP_ENV_FILE  Env file to load (default: ./mcp-server.env, else /etc/ansible-mcp.env)
+  ANSIBLE_MCP_PID_FILE  PID file (default: ./run/ansible-mcp.pid)
+  ANSIBLE_MCP_LOG_FILE  Log file (default: ./logs/ansible-mcp.log)
+  PYTHON_BIN            Python interpreter (default: ./.venv/bin/python)
+EOF
+}
+
+load_env() {
+  local env_file="${ANSIBLE_MCP_ENV_FILE:-}"
+  if [ -z "$env_file" ]; then
+    if [ -f "$SCRIPT_DIR/mcp-server.env" ]; then
+      env_file="$SCRIPT_DIR/mcp-server.env"
+    elif [ -f /etc/ansible-mcp.env ]; then
+      env_file="/etc/ansible-mcp.env"
+    fi
+  fi
+  if [ -n "$env_file" ]; then
+    if [ ! -f "$env_file" ]; then
+      echo "env file not found: $env_file" >&2
+      exit 1
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file"
+    set +a
+  fi
+}
+
+read_pid() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid="$(tr -dc '0-9' < "$PID_FILE")"
+  [ -n "$pid" ] || return 1
+  printf '%s\n' "$pid"
+}
+
+is_running() {
+  local pid
+  pid="$(read_pid)" || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+health_check() {
+  local url="http://127.0.0.1:${ANSIBLE_MCP_PORT:-8080}/healthz"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS -m 2 "$url" >/dev/null 2>&1
+    return $?
+  fi
+  "$PYTHON_BIN" - "$url" <<'PY' >/dev/null 2>&1
+import sys
+import urllib.request
+
+urllib.request.urlopen(sys.argv[1], timeout=2).read()
+PY
+}
+
+start() {
+  if is_running; then
+    echo "ansible-mcp-server already running (pid $(read_pid))"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+
+  if [ ! -x "$PYTHON_BIN" ]; then
+    echo "python not found: $PYTHON_BIN" >&2
+    echo "Create the virtualenv first: python3 -m venv .venv && .venv/bin/pip install ." >&2
+    return 1
+  fi
+
+  if [ -z "${ANSIBLE_MCP_TOKEN:-}" ]; then
+    echo "warning: ANSIBLE_MCP_TOKEN is not set; the service will run without authentication" >&2
+  fi
+
+  mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
+  cd "$SCRIPT_DIR" || return 1
+
+  nohup "$PYTHON_BIN" -m ansible_mcp >> "$LOG_FILE" 2>&1 < /dev/null &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  local i
+  for i in $(seq 1 20); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "ansible-mcp-server failed to start; see $LOG_FILE" >&2
+      tail -n 20 "$LOG_FILE" >&2 2>/dev/null
+      rm -f "$PID_FILE"
+      return 1
+    fi
+    if health_check; then
+      echo "ansible-mcp-server started (pid $pid)"
+      echo "health: http://127.0.0.1:${ANSIBLE_MCP_PORT:-8080}/healthz"
+      echo "log:    $LOG_FILE"
+      return 0
+    fi
+    sleep 0.25
+  done
+
+  echo "ansible-mcp-server started (pid $pid), but health check did not respond yet"
+  echo "log: $LOG_FILE"
+  return 0
+}
+
+stop() {
+  local pid
+  if ! pid="$(read_pid)"; then
+    echo "ansible-mcp-server is not running"
+    return 0
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "ansible-mcp-server is not running (stale pid file removed)"
+    rm -f "$PID_FILE"
+    return 0
+  fi
+
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 40); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$PID_FILE"
+      echo "ansible-mcp-server stopped (pid $pid)"
+      return 0
+    fi
+    sleep 0.25
+  done
+
+  kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE"
+  echo "ansible-mcp-server killed (pid $pid)"
+}
+
+status() {
+  local pid
+  if pid="$(read_pid)" && kill -0 "$pid" 2>/dev/null; then
+    echo "ansible-mcp-server is running (pid $pid)"
+    if health_check; then
+      echo "health: ok (http://127.0.0.1:${ANSIBLE_MCP_PORT:-8080}/healthz)"
+    else
+      echo "health: not responding (http://127.0.0.1:${ANSIBLE_MCP_PORT:-8080}/healthz)"
+    fi
+    echo "log: $LOG_FILE"
+    return 0
+  fi
+  echo "ansible-mcp-server is not running"
+  return 3
+}
+
+case "${1:-}" in
+  start)
+    load_env
+    start
+    ;;
+  stop)
+    stop
+    ;;
+  status)
+    load_env
+    status
+    ;;
+  restart)
+    load_env
+    stop
+    start
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

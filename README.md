@@ -46,6 +46,8 @@ cp inventory.example.ini inventory.ini
 # 启动
 export ANSIBLE_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 export ANSIBLE_MCP_INVENTORY="$PWD/inventory.ini"
+# 查看ANSIBLE_MCP_TOKEN
+echo $ANSIBLE_MCP_TOKEN
 ansible-mcp-server
 # 或者：python -m ansible_mcp
 ```
@@ -61,6 +63,33 @@ curl -i -X POST http://127.0.0.1:8080/mcp
 ```
 
 > 不设置 `ANSIBLE_MCP_TOKEN` 也能启动，但服务会告警且任何人可直接调用工具。仅限本机调试使用，切勿在无鉴权状态下暴露到公网。
+
+## 后台运行脚本
+
+项目根目录自带进程管理脚本 `ansible-mcp-server`（需要 bash）：
+
+```bash
+./ansible-mcp-server start    # 后台启动并等待健康检查通过
+./ansible-mcp-server stop     # 停止（先发 TERM，10 秒后仍未退出则 KILL）
+./ansible-mcp-server status   # 查看运行状态与健康检查（未运行时退出码 3）
+./ansible-mcp-server restart  # 重启
+```
+
+脚本行为：
+
+- 使用 `./.venv/bin/python -m ansible_mcp` 启动，不依赖 `PATH` 或手动 `activate`
+- 环境变量文件按顺序查找：`$ANSIBLE_MCP_ENV_FILE` → `./mcp-server.env` → `/etc/ansible-mcp.env`
+- PID 文件：`./run/ansible-mcp.pid`；日志：`./logs/ansible-mcp.log`（追加写入）
+- 可通过环境变量覆盖：`ANSIBLE_MCP_ENV_FILE`、`ANSIBLE_MCP_PID_FILE`、`ANSIBLE_MCP_LOG_FILE`、`PYTHON_BIN`
+
+示例 `mcp-server.env`（已加入 `.gitignore`，权限建议 600）：
+
+```bash
+ANSIBLE_MCP_TOKEN=change-me
+ANSIBLE_MCP_INVENTORY=/opt/ansible-mcp-server/inventory.ini
+ANSIBLE_MCP_PLAYBOOK_DIR=/opt/ansible-mcp-server/playbooks
+ANSIBLE_MCP_PORT=8080
+```
 
 ## 配置项
 

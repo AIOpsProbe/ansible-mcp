@@ -23,3 +23,8 @@ nohup.out
 
 # Local WorkBuddy workspace data
 .workbuddy/
+
+# Local runtime data
+run/
+logs/
+mcp-server.env
