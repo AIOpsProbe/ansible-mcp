@@ -32,24 +32,39 @@
 ## 快速开始
 
 ```bash
-git clone <your-repo-url> ansible-mcp-server
+git clone https://github.com/AIOpsProbe/ansible-mcp.git ansible-mcp-server
 cd ansible-mcp-server
 
+# 创建虚拟环境（Ubuntu 24.04 / Debian 12 等受 PEP 668 保护的系统，直接 pip install 会报
+# externally-managed-environment，务必使用 venv 里的 pip）
 python3 -m venv .venv
-source .venv/bin/activate
-pip install .
+.venv/bin/pip install .
 
 # 准备清单
 cp inventory.example.ini inventory.ini
 # 编辑 inventory.ini，填写主机与 SSH 凭据
 
-# 启动
-export ANSIBLE_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-export ANSIBLE_MCP_INVENTORY="$PWD/inventory.ini"
-# 查看ANSIBLE_MCP_TOKEN
-echo $ANSIBLE_MCP_TOKEN
-ansible-mcp-server
-# 或者：python -m ansible_mcp
+# 生成一个固定的访问 token 并写入环境文件（权限 600）
+cat > mcp-server.env <<EOF
+ANSIBLE_MCP_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+ANSIBLE_MCP_INVENTORY=$PWD/inventory.ini
+ANSIBLE_MCP_PLAYBOOK_DIR=$PWD/playbooks
+ANSIBLE_MCP_PORT=8080
+EOF
+chmod 600 mcp-server.env
+
+# 后台启动
+./ansible-mcp-server start
+./ansible-mcp-server status
+```
+
+token 固定保存在 `mcp-server.env` 中，随时可以查看：`grep ANSIBLE_MCP_TOKEN mcp-server.env`。
+
+> **不要用 `export ANSIBLE_MCP_TOKEN="$(python3 -c ...)"` 启动服务。** 这样生成的 token 只存在于执行命令的那个终端会话，换终端、断开 SSH 或交给 systemd 后就找不回来了；每次重新执行还会生成新 token，导致客户端配置失效。需要在前台调试时可以这样：
+
+```bash
+set -a; source mcp-server.env; set +a
+.venv/bin/python -m ansible_mcp
 ```
 
 启动后验证：
@@ -78,9 +93,10 @@ curl -i -X POST http://127.0.0.1:8080/mcp
 脚本行为：
 
 - 使用 `./.venv/bin/python -m ansible_mcp` 启动，不依赖 `PATH` 或手动 `activate`
-- 环境变量文件按顺序查找：`$ANSIBLE_MCP_ENV_FILE` → `./mcp-server.env` → `/etc/ansible-mcp.env`
+- 环境变量文件按顺序查找：`$ANSIBLE_MCP_ENV_FILE` → `./mcp-server.env` → `/etc/ansible-mcp.env`，`start`/`restart`/`status` 都会加载
 - PID 文件：`./run/ansible-mcp.pid`；日志：`./logs/ansible-mcp.log`（追加写入）
 - 可通过环境变量覆盖：`ANSIBLE_MCP_ENV_FILE`、`ANSIBLE_MCP_PID_FILE`、`ANSIBLE_MCP_LOG_FILE`、`PYTHON_BIN`
+- 停止时先发 `TERM`，最多等待 10 秒，仍未退出再 `KILL`
 
 示例 `mcp-server.env`（已加入 `.gitignore`，权限建议 600）：
 
@@ -90,6 +106,34 @@ ANSIBLE_MCP_INVENTORY=/opt/ansible-mcp-server/inventory.ini
 ANSIBLE_MCP_PLAYBOOK_DIR=/opt/ansible-mcp-server/playbooks
 ANSIBLE_MCP_PORT=8080
 ```
+
+脚本以 `nohup ... &` 方式在后台运行，**服务器重启后不会自动拉起**；需要开机自启时使用 systemd：
+
+```bash
+sudo tee /etc/systemd/system/ansible-mcp.service >/dev/null <<'EOF'
+[Unit]
+Description=Ansible MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ansible-mcp-server
+EnvironmentFile=/opt/ansible-mcp-server/mcp-server.env
+ExecStart=/opt/ansible-mcp-server/.venv/bin/python -m ansible_mcp
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now ansible-mcp
+sudo journalctl -u ansible-mcp -f
+```
+
+使用 systemd 时不要再执行 `./ansible-mcp-server start`，避免重复启动和端口冲突；`EnvironmentFile` 指向已有的 `mcp-server.env` 即可，文件里的每行写成 `KEY=VALUE`，不要带 `export`。
 
 ## 配置项
 
